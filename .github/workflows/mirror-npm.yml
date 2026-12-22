@@ -1,0 +1,82 @@
+name: Mirror npm v0.1.0 to GitHub Packages
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mirror-npm.yml']
+  workflow_dispatch:
+permissions:
+  packages: write
+concurrency:
+  group: mirror-npm-0.1.0
+  cancel-in-progress: false
+jobs:
+  mirror:
+    if: github.repository == 'sahithya9550/lockfile-brief' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      MIRROR_REPO: sahithya9550/lockfile-brief
+      MIRROR_NAME: '@sahithya9550/lockfile-brief'
+    steps:
+      - name: Download and verify public npm release
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --max-time 60 'https://registry.npmjs.org/@sahithya9550/lockfile-brief/-/lockfile-brief-0.1.0.tgz' -o original.tgz
+          echo '7a9504f48de39c5d921c8f42f532676f2ded31575065e70d785c45c68acdb2fb  original.tgz' | sha256sum -c -
+      - name: Link mirror to its dedicated repository and verify archive
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import copy, gzip, io, json, pathlib, tarfile
+          import os
+          src = pathlib.Path("original.tgz")
+          repo = os.environ["MIRROR_REPO"]
+          name = os.environ["MIRROR_NAME"]
+          with tarfile.open(src, "r:gz") as original, open("mirror.tgz", "wb") as raw:
+              with gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as compressed:
+                  with tarfile.open(fileobj=compressed, mode="w") as output:
+                      members = original.getmembers()
+                      assert len({m.name for m in members}) == len(members)
+                      assert "package/LICENSE" in {m.name for m in members}
+                      for member in members:
+                          assert member.isfile() and member.name.startswith("package/")
+                          assert ".." not in pathlib.PurePosixPath(member.name).parts
+                          body = original.extractfile(member).read()
+                          if member.name == "package/package.json":
+                              manifest = json.loads(body)
+                              assert manifest["name"] == name
+                              assert manifest["version"] == "0.1.0"
+                              assert manifest["license"] == "Apache-2.0"
+                              manifest["repository"] = {"type": "git", "url": "git+https://github.com/" + repo + ".git"}
+                              body = (json.dumps(manifest, indent=2) + "\n").encode()
+                          info = copy.copy(member)
+                          info.size = len(body)
+                          output.addfile(info, io.BytesIO(body))
+          with tarfile.open(src) as original, tarfile.open("mirror.tgz") as mirror:
+              assert original.getnames() == mirror.getnames()
+              for member in original.getmembers():
+                  new = mirror.getmember(member.name)
+                  assert member.mode == new.mode
+                  oldbody = original.extractfile(member).read()
+                  newbody = mirror.extractfile(new).read()
+                  if member.name == "package/package.json":
+                      olddata, newdata = json.loads(oldbody), json.loads(newbody)
+                      olddata.pop("repository")
+                      newdata.pop("repository")
+                      assert olddata == newdata
+                  else:
+                      assert oldbody == newbody
+          print("Verified identical package contents except repository metadata.")
+          PY
+      - name: Publish verified archive to GitHub only
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/mirror-npmrc"
+          printf '%s\n' '@sahithya9550:registry=https://npm.pkg.github.com' '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          npm publish ./mirror.tgz --registry=https://npm.pkg.github.com --ignore-scripts --access public
+          npm view "$MIRROR_NAME@0.1.0" version --registry=https://npm.pkg.github.com
+          npm pack "$MIRROR_NAME@0.1.0" --registry=https://npm.pkg.github.com --ignore-scripts --pack-destination "$RUNNER_TEMP" --json
+          cmp ./mirror.tgz "$RUNNER_TEMP/sahithya9550-lockfile-brief-0.1.0.tgz"
+          rm -f "$NPM_CONFIG_USERCONFIG"
